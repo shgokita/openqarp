@@ -35,11 +35,13 @@ class OqtopusEngine(Engine):
     against ``device_from_oqtopus``: ``sx_rz`` basis, directed coupling map)
     and submits OpenQASM 3 with server-side transpilation switched off.
     Measurement is spelled out on the routed register, so counts come back
-    keyed by logical qubit.  Counts-consuming primitives, ``batch_run`` and
-    the parameter-shift / finite-difference / SPSA gradients work unchanged;
+    keyed by logical qubit.  In client mode, counts-consuming primitives,
+    ``batch_run`` and parameter-shift / finite-difference / SPSA gradients work;
     anything needing amplitudes, exact readout, an injected initial state or
     feed-forward raises ``CapabilityError``.  A job the service fails or
-    cancels raises ``RemoteJobError``.
+    cancels raises ``RemoteJobError``.  Experimental SSE mode supports VQE,
+    direct ``Sampler`` and ``PauliAveraging`` execution, but not direct
+    primitive batches or gradients.
 
     Args:
         device_id: The OQTOPUS device to run on.
@@ -54,6 +56,8 @@ class OqtopusEngine(Engine):
             (``{"ro_error_mitigation": "pseudo_inverse"}``).  When set, a
             result's shot count is the total the service returns, which
             mitigation can leave below ``n_shots``.
+        execution: ``"client"`` for local algorithm execution or ``"sse"`` to
+            execute supported algorithms and primitives in OQTOPUS SSE jobs.
     """
 
     supports_initial_state = False
@@ -68,7 +72,10 @@ class OqtopusEngine(Engine):
         timeout: float = 600.0,
         job_name: str = "qarp",
         mitigation_info: Optional[Mapping[str, Any]] = None,
+        execution: str = "client",
     ):
+        if execution not in ("client", "sse"):
+            raise ValueError(f"OqtopusEngine: unknown execution mode {execution!r}")
         if n_shots is Shots.EXACT:
             raise CapabilityError(
                 "OqtopusEngine: n_shots=qarp.EXACT is not available — a remote "
@@ -86,10 +93,31 @@ class OqtopusEngine(Engine):
         self._timeout = timeout
         self._job_name = job_name
         self._mitigation_info = None if mitigation_info is None else dict(mitigation_info)
+        self._execution = execution
         self._seed = None  # hardware randomness is not seedable
         self._primitives: list[Runnable] = []
-        self._device = device_from_oqtopus(transport.get_device(device_id))
+        self._sse_snapshots: dict[int, dict] = {}
+        self._device_info = transport.get_device(device_id)
+        if execution == "sse" and getattr(transport, "_used_fallback_topology", False):
+            raise CapabilityError("SSE execution requires a published device topology")
+        self._device = device_from_oqtopus(self._device_info)
         self._emitter = qx.QASM3Emitter()
+
+    @property
+    def execution(self) -> str:
+        """Return where supported algorithms and primitives execute."""
+        return self._execution
+
+    def _run_sse_program(self, program: str, *, name: str = "VQE"):
+        run_sse = getattr(self._transport, "run_sse", None)
+        if run_sse is None:
+            raise CapabilityError("SSE execution requires an SSE-capable OQTOPUS transport")
+        return run_sse(
+            program=program,
+            device_id=self._device_id,
+            name=f"{self._job_name}:{name}",
+            timeout=self._timeout,
+        )
 
     @property
     def device(self) -> qx.Device:
@@ -107,6 +135,27 @@ class OqtopusEngine(Engine):
         # The device record by identity: every engine instance recompiles under
         # rebuild=False, two on the same device id included.  Safe, never stale.
         return (type(self), self._device)
+
+    def _compile_primitives(self, primitives, params, rebuild):
+        previous = {id(primitive): tuple(primitive.compiled) for primitive in primitives}
+        fresh = super()._compile_primitives(primitives, params, rebuild)
+        if self._execution == "sse":
+            for primitive in primitives:
+                before = previous[id(primitive)]
+                reused = (
+                    before
+                    and len(before) == len(primitive.compiled)
+                    and all(old is new for old, new in zip(before, primitive.compiled, strict=True))
+                )
+                if reused and id(primitive) in self._sse_snapshots:
+                    continue
+                snapshot_fn = getattr(primitive, "_snapshot_sse", None)
+                snapshot = None if snapshot_fn is None else snapshot_fn()
+                if snapshot is None:
+                    self._sse_snapshots.pop(id(primitive), None)
+                else:
+                    self._sse_snapshots[id(primitive)] = snapshot
+        return fresh
 
     # ── compile ────────────────────────────────────────────────────────────
 
@@ -162,9 +211,20 @@ class OqtopusEngine(Engine):
                 ),
             )
 
+    def _pre_run(self) -> None:
+        if self._execution == "sse":
+            for primitive in self._primitives:
+                if id(primitive) not in self._sse_snapshots:
+                    raise CapabilityError("SSE execution does not support this primitive")
+
     # ── dispatch ───────────────────────────────────────────────────────────
 
     def _dispatch_one(self, prim: Runnable, compiled, ordinal: int, params):
+        if self._execution == "sse":
+            run_sse = getattr(prim, "_run_sse", None)
+            if run_sse is None:
+                raise CapabilityError("SSE execution does not support this primitive")
+            return run_sse(self, params), ordinal + len(compiled)
         shots = self._resolve_shots(prim)
         jobs = [
             (f"{self._job_name}:{type(prim).__name__}:{ordinal + k}", cmds, shots)
@@ -184,6 +244,8 @@ class OqtopusEngine(Engine):
         """Submit every (parameter set × primitive × circuit) job up front,
         wait once, then assemble ``results[set_idx][prim_idx]``.  This is what
         makes a parameter-shift gradient one round trip."""
+        if self._execution == "sse":
+            raise CapabilityError("SSE primitive batch and gradient execution is not yet supported")
         jobs: list[tuple[str, Any, int]] = []
         index: list[list[list[int]]] = []  # index[set_idx][prim_idx][circ_idx] -> job position
         k = 0

@@ -11,6 +11,7 @@ credentials.
 from __future__ import annotations
 
 import copy
+import json
 import time
 from collections import Counter
 from typing import Any, Mapping, Optional, Protocol, Sequence, TypedDict
@@ -226,6 +227,7 @@ class RemoteOqtopusTransport:
         dev = self._client.get_device(device_id)
         info = dev.device_info
         if info and "qubits" in info:
+            self._used_fallback_topology = False
             info = dict(info)
             info.setdefault("device_id", device_id)
             return info
@@ -235,6 +237,7 @@ class RemoteOqtopusTransport:
                 f"RemoteOqtopusTransport: device {device_id!r} publishes neither a "
                 "device_info topology nor n_qubits"
             )
+        self._used_fallback_topology = True
         return _all_to_all_device_info(int(n), device_id)
 
     def submit(
@@ -255,6 +258,32 @@ class RemoteOqtopusTransport:
             mitigation_info=None if mitigation_info is None else dict(mitigation_info),
         )
         return str(self._client.submit_job(spec).job_id)
+
+    def run_sse(self, *, program: str, device_id: str, name: str, timeout: float):
+        """Submit an SSE program and extract its structured result."""
+        spec = self._spec_cls.sse(device_id=device_id, program=program, name=name)
+        job = self._client.run_sse(spec, timeout=timeout)
+        status = _status_name(job.status)
+        if status != "succeeded":
+            from ...errors import RemoteJobError
+
+            raise RemoteJobError(str(job.job_id), status, job.message)
+        markers = ("__QARP_SSE_VQE_RESULT__", "__QARP_SSE_PRIMITIVE_RESULT__")
+        lines = [
+            line.split(marker, 1)[1]
+            for line in job.read_log_text().splitlines()
+            for marker in markers
+            if marker in line
+        ]
+        if len(lines) != 1:
+            raise RuntimeError("SSE result is missing or ambiguous in the job log")
+        try:
+            result = json.loads(lines[0])
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("SSE returned an invalid result") from exc
+        if not isinstance(result, dict):
+            raise RuntimeError("SSE returned an invalid result")
+        return str(job.job_id), result
 
     def wait_all(self, job_ids: Sequence[str], *, timeout: float) -> list[JobOutcome]:
         deadline = time.monotonic() + timeout
@@ -312,6 +341,82 @@ class RemoteOqtopusTransport:
                 self._client.cancel_job(jid)
             except Exception:
                 continue  # finished, unknown to the service, or unreachable: best effort
+
+
+class SseOqtopusTransport(RemoteOqtopusTransport):
+    """Run sampling jobs sequentially through the in-container SDK."""
+
+    def __init__(self, device_info):
+        super().__init__()
+        self._device_info = copy.deepcopy(device_info)
+        self._pending = {}
+        self._outcomes = {}
+        self._next_id = 0
+
+    def get_device(self, device_id):
+        info = copy.deepcopy(self._device_info)
+        info.setdefault("device_id", device_id)
+        if info["device_id"] != device_id:
+            raise ValueError(f"SSE topology is for {info['device_id']!r}, not {device_id!r}")
+        return info
+
+    def submit(self, *, program, shots, device_id, name, mitigation_info=None):
+        self.get_device(device_id)
+        job_id = f"sse-qarp-{self._next_id}"
+        self._next_id += 1
+        self._pending[job_id] = self._spec_cls.sampling(
+            device_id=device_id,
+            program=program,
+            shots=shots,
+            name=name,
+            transpiler_info={"transpiler_lib": None},
+            mitigation_info=mitigation_info,
+        )
+        return job_id
+
+    def wait_all(self, job_ids, *, timeout):
+        missing = [
+            job_id
+            for job_id in job_ids
+            if job_id not in self._pending and job_id not in self._outcomes
+        ]
+        if missing:
+            raise ValueError(f"Unknown SSE sampling jobs: {missing}")
+        deadline = time.monotonic() + timeout
+        for job_id in job_ids:
+            if job_id in self._outcomes:
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"SSE sampling jobs did not finish within {timeout}s")
+            job = self._client.run_sampling(self._pending[job_id], timeout=remaining)
+            payload = job.sampling
+            raw = (
+                payload.get("counts")
+                if isinstance(payload, Mapping)
+                else getattr(payload, "counts", None)
+            )
+            counts = None
+            if raw is not None:
+                counts = {}
+                for key, value in raw.items():
+                    if isinstance(value, float) and not value.is_integer():
+                        raise ValueError(
+                            f"SSE sampling returned a non-integral count {value!r} for {key!r}"
+                        )
+                    counts[str(key)] = int(value)
+            self._outcomes[job_id] = {
+                "job_id": job_id,
+                "status": _status_name(job.status),
+                "counts": counts,
+                "message": None if job.message is None else str(job.message),
+            }
+            del self._pending[job_id]
+        return [copy.deepcopy(self._outcomes[job_id]) for job_id in job_ids]
+
+    def cancel(self, job_ids):
+        for job_id in job_ids:
+            self._pending.pop(job_id, None)
 
 
 def _status_name(status: Any) -> str:

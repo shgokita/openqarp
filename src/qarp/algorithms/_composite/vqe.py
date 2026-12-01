@@ -62,3 +62,53 @@ class VQE(VQA):
             engine=engine,
             save_energy_history=save_energy_history,
         )
+
+    def build(self):
+        if getattr(self.engine, "execution", None) != "sse":
+            return super().build()
+        from ...errors import CapabilityError
+        from ._sse_vqe import encode_vqe
+
+        if type(self) is not VQE:
+            raise CapabilityError("SSE execution currently supports VQE only")
+        encode_vqe(self)
+        self._sse_built = True
+        return self
+
+    def run(self):
+        if getattr(self.engine, "execution", None) != "sse":
+            return super().run()
+        from scipy.optimize import OptimizeResult
+
+        from ._sse_vqe import encode_vqe, make_sse_program
+
+        if not getattr(self, "_sse_built", False):
+            raise RuntimeError("SSE VQE is not built; call build() first")
+        payload = encode_vqe(self)
+        device_info = dict(self.engine._device_info)
+        device_info["device_id"] = self.engine._device_id
+        payload.update(
+            {
+                "device_id": self.engine._device_id,
+                "device_info": device_info,
+                "engine_shots": self.engine._n_shots,
+                "timeout": self.engine._timeout,
+                "job_name": self.engine._job_name,
+                "mitigation_info": self.engine._mitigation_info,
+            }
+        )
+        self.sse_job_id, result = self.engine._run_sse_program(make_sse_program(payload))
+        if result.get("version") != 1 or not isinstance(result.get("optimizer_result"), dict):
+            raise RuntimeError("SSE VQE returned an invalid result")
+        restored = {}
+        for key, value in result["optimizer_result"].items():
+            if isinstance(value, dict) and set(value) == {"__qarp_array__"}:
+                value = np.asarray(value["__qarp_array__"])
+            restored[key] = value
+        if "x" not in restored or "fun" not in restored or "energy_history" not in result:
+            raise RuntimeError("SSE VQE returned an incomplete result")
+        restored["x"] = np.asarray(restored["x"], dtype=float)
+        self.energy_history = result["energy_history"]
+        self.result = OptimizeResult(restored)
+        self.final_block = self.ket.set_symbols(self.ket.parameter_map(self.result.x))
+        return self.result.fun, self.result.x

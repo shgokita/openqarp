@@ -54,6 +54,14 @@ touching those areas.
   `cc1plus` is OOM-killed compiling SymEngine.
 - Python tests: `pytest` (defaults exclude `slow`/`bench` markers; full run
   ≈ 8 min).  C++ tests: `python scripts/run_cpp_tests.py` (CI: the `ctest` job).
+- The opt-in SSE VQE integration test requires an SSE image containing a
+  compatible OpenQARP and SDK, a published device topology, and the local
+  Cloud/Engine stack. Set `QARP_OQTOPUS_SSE=1` and `QARP_OQTOPUS_DEVICE`, then
+  run `pytest -m slow tests/test_engines/test_oqtopus_live.py::test_sse_vqe_end_to_end`.
+  The same prerequisites apply to `test_sse_primitive_end_to_end` for the
+  experimental finite-shot Sampler and PauliAveraging paths.
+  The Cloud device-info metadata may name a different device from the requested
+  Cloud ID; retain the fetched topology but use the requested ID in SSE.
 - Notebooks: `pytest --nbmake examples/` needs `pip install -e ".[notebooks]"`
   (CI: the `notebooks` job, nightly).  Under a `-C editable.rebuild=true` install,
   export `SKBUILD_EDITABLE_VERBOSE=0` first: the import-time rebuild streams to

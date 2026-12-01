@@ -127,6 +127,60 @@ def test_engine_bell_end_to_end(transport, device_id):
         assert p == 1.0
 
 
+@pytest.mark.skipif(os.environ.get("QARP_OQTOPUS_SSE") != "1", reason="SSE live tier is opt-in")
+def test_sse_vqe_end_to_end(transport, device_id):
+    import qarpx as qx
+    from qarp.algorithms import VQE, PauliAveraging
+    from qarp.engines import OqtopusEngine
+    from qarp.optimizers import ScipyOptimizer
+
+    ket = SimpleBlock(1, name="vqe_ry")
+    ket.ry(0, qx.Param.symbol("theta"))
+    ket.build()
+    engine = OqtopusEngine(
+        device_id, transport=transport, execution="sse", n_shots=4000, timeout=600
+    )
+    vqe = VQE(
+        operator=qx.QubitOperator("Z0"),
+        ket=ket,
+        initial_parameters=[2.4],
+        primitive=PauliAveraging(),
+        optimizer=ScipyOptimizer("COBYLA", options={"maxiter": 15, "rhobeg": 0.4}),
+        engine=engine,
+    )
+    vqe.build()
+    energy, parameters = vqe.run()
+    assert energy < -0.9
+    assert abs(parameters[0] - math.pi) < 0.3
+    assert vqe.sse_job_id
+
+
+@pytest.mark.skipif(os.environ.get("QARP_OQTOPUS_SSE") != "1", reason="SSE live tier is opt-in")
+@pytest.mark.parametrize("kind", ["sampler", "pauli"])
+def test_sse_primitive_end_to_end(transport, device_id, kind):
+    import qarpx as qx
+    from qarp.algorithms import PauliAveraging
+    from qarp.engines import OqtopusEngine
+
+    ket = SimpleBlock(1, name="primitive_ry")
+    ket.ry(0, qx.Param.symbol("theta"))
+    ket.build()
+    engine = OqtopusEngine(
+        device_id, transport=transport, execution="sse", n_shots=4000, timeout=600
+    )
+    primitive = (
+        Sampler(ket=ket)
+        if kind == "sampler"
+        else PauliAveraging(ket=ket, operator=qx.QubitOperator("Z0"))
+    )
+    engine.build([primitive])
+    result = engine.run({"theta": 0.7})[0]
+    expected = math.cos(0.7)
+    actual = 2 * result.get((0,), 0.0) - 1 if kind == "sampler" else result
+    assert abs(actual - expected) < 0.08
+    assert engine.sse_job_id
+
+
 def test_mitigated_counts_are_integers(transport, device_id):
     """Plan open item 4: with readout mitigation requested the counts still
     come back as integers summing to the shot count."""

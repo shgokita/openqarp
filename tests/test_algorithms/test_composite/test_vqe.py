@@ -259,6 +259,27 @@ def test_vqe_parameterless_ansatz_rejected(fh_model):
         VQE(operator=ham, ket=ComputationalBasisStateBlock([1, 1, 0, 0]))
 
 
+def test_sse_vqe_encoding_preserves_symbols_and_operator():
+    import qarpx as qx
+    from qarp.algorithms import PauliAveraging
+    from qarp.algorithms._composite._sse_vqe import encode_vqe
+    from qarp.blocks import SimpleBlock
+
+    ket = SimpleBlock(1)
+    ket.ry(0, qx.Param.symbol("theta"))
+    ket.build()
+    vqe = VQE(
+        operator=qx.QubitOperator("Z0", 2.0),
+        ket=ket,
+        primitive=PauliAveraging(),
+        initial_parameters=[2.4],
+    )
+    payload = encode_vqe(vqe)
+    assert payload["symbols"] == ["theta"]
+    assert payload["terms"] == [{"pauli": [[0, "Z"]], "coefficient": 2.0}]
+    assert SimpleBlock.from_qasm3(payload["ket_qasm"]).symbols == ket.symbols
+
+
 @pytest.mark.parametrize("method", ["parameter-shift", "finite-diff"])
 def test_vqe_reaches_ground_energy_with_sampled_primitive_and_method_string(method):
     """A COUNTS primitive under n_shots=EXACT with an explicit gradient method

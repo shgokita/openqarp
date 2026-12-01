@@ -191,6 +191,16 @@ class PrimitiveAlgorithm(ABC):
     def compiled_circuits(self) -> list[list]:
         return [c.commands for c in self.compiled]
 
+    def _run_sse(self, engine, params):
+        from ._sse import run_sse_primitive
+
+        return run_sse_primitive(self, engine, params)
+
+    def _snapshot_sse(self):
+        from ._sse import snapshot_sse_primitive
+
+        return snapshot_sse_primitive(self)
+
     @property
     def _n_qubits_list(self) -> list[int]:
         return [c.n_qubits for c in self.compiled]

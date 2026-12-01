@@ -255,12 +255,76 @@ what the example notebook uses:
    # The real thing: the SDK reads OQTOPUS_URL / OQTOPUS_API_TOKEN.
    engine = OqtopusEngine("qulacs", n_shots=4000)
 
+Experimental SSE VQE
+~~~~~~~~~~~~~~~~~~~~
+
+``OqtopusEngine("qulacs", execution="sse")`` runs a supported VQE's
+optimization and ``PauliAveraging`` inside one SSE job. Construct and run
+the VQE normally; ``vqe.sse_job_id`` identifies the submitted job. Omitting
+``execution`` keeps the existing client-side behavior.
+
+.. code-block:: python
+
+    import qarpx as qx
+    from qarp.algorithms import PauliAveraging, VQE
+    from qarp.blocks import SimpleBlock
+    from qarp.engines import OqtopusEngine
+    from qarp.optimizers import ScipyOptimizer
+
+    ket = SimpleBlock(1, name="vqe_ry")
+    ket.ry(0, qx.Param.symbol("theta"))
+    ket.build()
+    engine = OqtopusEngine("qulacs", execution="sse", n_shots=4000)
+    vqe = VQE(operator=qx.QubitOperator("Z0"), ket=ket,
+                 initial_parameters={"theta": 2.4}, primitive=PauliAveraging(),
+                 optimizer=ScipyOptimizer("COBYLA"), engine=engine)
+    vqe.build()
+    energy, parameters = vqe.run()
+    print(vqe.sse_job_id, energy, parameters)
+
+The VQE draft supports ``QubitOperator`` with real coefficients, the default
+Pauli grouping, and SciPy's COBYLA, BFGS, or CG optimizers. The ansatz must
+round-trip through OpenQASM 3. Other VQE primitives and optimizers are refused.
+
+Experimental SSE primitive execution
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Finite-shot ``Sampler`` and ``PauliAveraging`` can also run directly in SSE:
+
+.. code-block:: python
+
+    import qarpx as qx
+    from qarp.algorithms import PauliAveraging, Sampler
+    from qarp.blocks import SimpleBlock
+    from qarp.engines import OqtopusEngine
+
+    ket = SimpleBlock(1, name="ry")
+    ket.ry(0, qx.Param.symbol("theta"))
+    ket.build()
+    engine = OqtopusEngine("qulacs", execution="sse", n_shots=4000)
+    sampler = Sampler(ket=ket)
+    estimator = PauliAveraging(ket=ket, operator=qx.QubitOperator("Z0"))
+    engine.build([sampler, estimator])
+    distribution, expectation = engine.run({"theta": 0.7})
+
+Each primitive in ``run()`` submits a separate SSE parent job;
+``engine.sse_job_id`` holds the last successful job ID. ``PauliAveraging``
+supports real-coefficient operators and the built-in ``FullyCommuting`` and
+``QubitWiseCommuting`` grouping strategies. Custom primitives, other
+sampling-based primitives, exact readout, and direct primitive batch or gradient
+execution are not yet supported in SSE mode. VQE's supported gradient methods
+remain available within its SSE job.
+
+Both SSE paths require a published device topology and an SSE image with a
+compatible OpenQARP and OQTOPUS SDK. Results are transferred in the SSE job log;
+in-flight SSE sampling calls cannot currently be interrupted.
+
 What a remote device cannot do is refused with :class:`~qarp.errors.CapabilityError`
 before any job is submitted: ``StateVector`` and every other amplitude consumer,
 ``n_shots=qarp.EXACT``, ``initial_state=``, mid-circuit measurement, reset and
 classical control, and the adjoint gradient.  A job the service fails or cancels raises
 :class:`~qarp.errors.RemoteJobError`, carrying ``job_id``, ``status`` and the
-service message.  Any error raised while a call's jobs are submitted or awaited,
+service message.  In client mode, any error raised while a call's jobs are submitted or awaited,
 a timeout or an interrupt included, cancels every outstanding job of that call
 before it propagates.  There is no ``seed`` — hardware
 randomness is not seedable — and no ``device=``: the device is fetched, never
@@ -271,7 +335,7 @@ to slightly less than ``n_shots``; with ``mitigation_info`` set, a result's
 shot count is the total returned.  Without it, counts must sum to ``n_shots``
 exactly.  A real-valued payload is refused with ``ValueError`` at fetch rather
 than truncated.  A circuit whose symbols are
-not bound by ``run(params)`` is refused the same way before any job is
+not bound by ``run(params)`` is refused before that primitive's job is
 submitted.  Three limits are not checked up front: the engine assumes the
 ``x, sx, rz, cx`` basis, so a device publishing another one fails the job at
 the gateway; the service does not yet publish a device's shot limit, so an

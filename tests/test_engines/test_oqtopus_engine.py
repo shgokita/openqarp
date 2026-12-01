@@ -91,6 +91,20 @@ def test_device_is_built_from_the_transport():
     assert eng.supports_initial_state is False
 
 
+@pytest.mark.parametrize("execution", ["client", "sse"])
+def test_execution_mode(execution):
+    assert _engine(1, execution=execution).execution == execution
+
+
+def test_execution_mode_defaults_to_client():
+    assert _engine(1).execution == "client"
+
+
+def test_execution_mode_rejects_unknown_value():
+    with pytest.raises(ValueError, match="execution mode"):
+        _engine(1, execution="other")
+
+
 # ── routing and emission ─────────────────────────────────────────────────
 
 

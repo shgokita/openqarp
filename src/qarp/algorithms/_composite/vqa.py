@@ -115,6 +115,10 @@ class VQA(CompositeAlgorithm):
         return self.final_block
 
     def build(self):
+        if getattr(self.engine, "execution", None) == "sse":
+            from ...errors import CapabilityError
+
+            raise CapabilityError("SSE execution currently supports VQE only")
         self.primitive.ket = self.ket
         self.primitive.bra = self.ket
         self.primitive.operator = self.operator
@@ -143,6 +147,10 @@ class VQA(CompositeAlgorithm):
         Returns:
             The final energy and final parameters as a float and list of floats.
         """
+        if getattr(self.engine, "execution", None) == "sse":
+            from ...errors import CapabilityError
+
+            raise CapabilityError("SSE execution currently supports VQE only")
         self.energy_history = []
         symbols = self.ket.symbols
 
